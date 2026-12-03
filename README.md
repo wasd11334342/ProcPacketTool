@@ -10,6 +10,27 @@ Windows 上的進程收發包工具（WinForms）：選一個進程或視窗，�
 - **API 分頁**：把明文 HTTP 的請求與回應配對成一筆，自動解開 chunked／gzip／deflate；HTTPS 從 TLS ClientHello 讀出主機名稱。
 - **HTTPS 解密代理**：本機產生根憑證並安裝到「目前使用者」的受信任根憑證，在 127.0.0.1 開代理並設定系統代理，解密目標進程的 HTTPS，看得到方法、路徑、標頭與內容。
 - **發包**：用新連線對指定位址送 TCP／UDP 資料並顯示回應。
+- **命令列（`ppt.exe`）**：工具開著放背景時，用命令列選目標、開始／停止收包、列出與過濾封包、看 API 紀錄、啟動代理，不用切到前景。
+
+## 命令列
+
+工具視窗開著時（收包要以系統管理員執行），`ppt.exe` 透過 named pipe 對它下指令；這條 pipe 只開放給同一個 Windows 帳號，並拒絕從網路連進來。
+
+```
+ppt target title 勞氏            # 依視窗標題選目標（含隱藏視窗）
+ppt capture start
+ppt packets --dir in --kind other --max-bytes 32
+ppt packets --follow --seconds 60   # 持續印出新封包
+ppt export --out p.txt --from 13:51:44 --to 13:51:46   # 匯出某段時間的封包
+ppt api show 12
+ppt help                         # 完整指令
+```
+
+`procs`、`windows`、`conns <PID>`、`send` 不需要工具開著。結束代碼：0 成功、1 錯誤、2 連不到工具。指令一覽見 [AGENT.md](AGENT.md)。
+
+### 讓命令列能以系統管理員開啟工具
+
+以系統管理員執行一次 `install-admin-task.ps1`：它把 `ProcPacketTool.exe` 複製到 `C:\Program Files\ProcPacketTool\`（一般權限改不了，避免被替換來取得系統管理員權限），建立以最高權限執行的排程工作「ProcPacketTool (admin)」並加上防火牆規則。之後 `ppt start-admin` 就能以系統管理員開啟工具，不會跳 UAC。重新編譯後要再執行一次才會更新那份複本；加 `-Uninstall` 可全部移除。
 
 ## 編譯
 
@@ -19,7 +40,7 @@ Windows 上的進程收發包工具（WinForms）：選一個進程或視窗，�
 build.bat
 ```
 
-產生 `ProcPacketTool.exe`（AnyCPU）與 `ProcPacketTool32.exe`（x86）。
+產生 `ProcPacketTool.exe`（AnyCPU）、`ProcPacketTool32.exe`（x86）與命令列的 `ppt.exe`。
 
 ## 使用須知
 

@@ -39,6 +39,7 @@ namespace ProcPacketTool
         public string Flags;      // TCP 旗標，例如 "ACK PSH"；UDP 為空字串
         public string Kind;       // GET、POST、HTTP 200、TLS 資料…；認不出來是空字串
         public byte[] Payload;
+        public long Seq;          // 存進清單時編的流水號，CLI 用 --since 取新封包
     }
 
     static class NetTable
@@ -344,6 +345,7 @@ namespace ProcPacketTool
         public List<byte> Req = new List<byte>();
         public List<byte> Resp = new List<byte>();
         public ListViewItem Item;
+        public long Id;                          // 流水號，CLI 用
         public string Source = "收包";            // "收包" 或 "代理"
         public string Scheme;                    // 代理記錄才有："http" 或 "https"
         public int Pid;
@@ -522,7 +524,111 @@ namespace ProcPacketTool
         }
     }
 
-    class MainForm : Form
+    // 封包過濾條件：畫面上的過濾列和 CLI 的 packets 指令共用
+    class PacketFilter
+    {
+        public string Dir = "全部";   // 全部、收、發
+        public string Kind = "全部";  // 全部、HTTP、TLS、其他
+        public string Proto;          // null 表示不限，否則 TCP 或 UDP
+        public int Port;              // 0 表示不限，否則來源或目的埠其中之一
+        public DateTime? From, To;    // 時間範圍（含頭尾）
+        public long SeqFrom, SeqTo;   // 流水號範圍（含頭尾），0 表示不限
+        public List<byte[]> Needles = new List<byte[]>();
+        public bool IgnoreCase, HasText;
+
+        // 回傳 false 表示十六進位格式錯（這時什麼都不會符合）
+        public bool SetText(string q, bool hex)
+        {
+            Needles = new List<byte[]>();
+            IgnoreCase = false;
+            HasText = q != null && q.Trim().Length > 0;
+            if (!HasText) return true;
+            if (hex)
+            {
+                try { Needles.Add(Hex.Parse(q)); return true; }
+                catch { return false; }
+            }
+            // 文字：同一段字用幾種常見編碼都找一次（遊戲常用 Big5）
+            IgnoreCase = true;
+            var encs = new List<Encoding> { Encoding.UTF8, Encoding.Unicode };
+            try { encs.Add(Encoding.GetEncoding(950)); } catch { }
+            foreach (var enc in encs)
+            {
+                byte[] b = enc.GetBytes(q);
+                if (b.Length > 0 && !Needles.Any(x => x.SequenceEqual(b))) Needles.Add(b);
+            }
+            return true;
+        }
+
+        public bool Matches(PacketInfo p)
+        {
+            if (Dir != "全部" && p.Direction != Dir) return false;
+            if (Kind == "HTTP" && !(Http.IsRequest(p.Kind) || Http.IsResponse(p.Kind))) return false;
+            if (Kind == "TLS" && !p.Kind.StartsWith("TLS")) return false;
+            if (Kind == "其他" && p.Kind != "") return false;
+            if (Proto != null && p.Proto != Proto) return false;
+            if (Port != 0 && p.SrcPort != Port && p.DstPort != Port) return false;
+            if (From.HasValue && p.Time < From.Value) return false;
+            if (To.HasValue && p.Time > To.Value) return false;
+            if (SeqFrom != 0 && p.Seq < SeqFrom) return false;
+            if (SeqTo != 0 && p.Seq > SeqTo) return false;
+            if (HasText && !Needles.Any(n => IndexOf(p.Payload, n, IgnoreCase) >= 0)) return false;
+            return true;
+        }
+
+        // 解析時間：可以只給時間（當天），或含日期。isEnd 為 true 時補到該精度的最後一刻，
+        // 例如 --to 13:51:46 包含 13:51:46.999
+        public static bool TryParseTime(string s, bool isEnd, out DateTime result)
+        {
+            string[] withDate = { "yyyy-MM-dd HH:mm:ss.fff", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm" };
+            string[] timeOnly = { "HH:mm:ss.fff", "HH:mm:ss", "HH:mm" };
+            // 補到該精度的最後一刻（封包時間比毫秒更細，例如 19.0183 要算在 --to 19.018 裡）
+            TimeSpan[] pad = {
+                TimeSpan.FromTicks(TimeSpan.TicksPerMillisecond - 1),
+                TimeSpan.FromTicks(TimeSpan.TicksPerSecond - 1),
+                TimeSpan.FromTicks(TimeSpan.TicksPerMinute - 1)
+            };
+            var ci = System.Globalization.CultureInfo.InvariantCulture;
+            s = s.Trim().Replace('T', ' ');
+            for (int i = 0; i < 3; i++)
+            {
+                if (DateTime.TryParseExact(s, withDate[i], ci, System.Globalization.DateTimeStyles.None, out result))
+                {
+                    if (isEnd) result += pad[i];
+                    return true;
+                }
+                if (DateTime.TryParseExact(s, timeOnly[i], ci, System.Globalization.DateTimeStyles.None, out result))
+                {
+                    result = DateTime.Today + result.TimeOfDay;
+                    if (result > DateTime.Now.AddMinutes(1)) result = result.AddDays(-1); // 比現在還晚，就是指昨天
+                    if (isEnd) result += pad[i];
+                    return true;
+                }
+            }
+            result = DateTime.MinValue;
+            return false;
+        }
+
+        static int IndexOf(byte[] hay, byte[] needle, bool ignoreAsciiCase)
+        {
+            if (needle.Length == 0 || needle.Length > hay.Length) return -1;
+            for (int i = 0; i <= hay.Length - needle.Length; i++)
+            {
+                int j = 0;
+                for (; j < needle.Length; j++)
+                {
+                    byte a = hay[i + j], b = needle[j];
+                    if (a == b) continue;
+                    if (ignoreAsciiCase && a < 128 && b < 128 && char.ToLowerInvariant((char)a) == char.ToLowerInvariant((char)b)) continue;
+                    break;
+                }
+                if (j == needle.Length) return i;
+            }
+            return -1;
+        }
+    }
+
+    partial class MainForm : Form
     {
         // 進程選擇
         RadioButton rbProc = new RadioButton { Text = "依進程", AutoSize = true, Checked = true };
@@ -555,6 +661,7 @@ namespace ProcPacketTool
         TextBox txtFilter = new TextBox { Width = 200 };
         CheckBox chkFilterHex = new CheckBox { Text = "十六進位", AutoSize = true };
         Button btnFilterReset = new Button { Text = "清除過濾", AutoSize = true };
+        Button btnExport = new Button { Text = "匯出…", AutoSize = true };
         Label lblFilterCount = new Label { AutoSize = true, ForeColor = Color.Gray };
         System.Windows.Forms.Timer filterTimer = new System.Windows.Forms.Timer { Interval = 300 };
 
@@ -580,10 +687,9 @@ namespace ProcPacketTool
         const int MaxApi = 5000;
         const int MaxBody = 512 * 1024;
 
-        // 目前生效的過濾條件
-        string fDir = "全部", fKind = "全部";
-        List<byte[]> fNeedles = new List<byte[]>();
-        bool fIgnoreCase, fHasText;
+        // 目前生效的過濾條件（畫面上的過濾列）
+        PacketFilter uiFilter = new PacketFilter();
+        long packetSeq, apiSeq;
 
         // 發包
         ComboBox cboSendProto = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 60 };
@@ -654,6 +760,7 @@ namespace ProcPacketTool
             chkFilterHex.CheckedChanged += (s, e) => RebuildPacketList();
             txtFilter.TextChanged += (s, e) => { filterTimer.Stop(); filterTimer.Start(); };
             filterTimer.Tick += (s, e) => { filterTimer.Stop(); RebuildPacketList(); };
+            btnExport.Click += (s, e) => ExportPackets(lvPkt.SelectedIndices.Count > 0); // 有選取就匯出選取的，否則匯出清單全部
             btnFilterReset.Click += (s, e) =>
             {
                 cboFilterDir.SelectedIndex = 0; cboFilterKind.SelectedIndex = 0;
@@ -734,11 +841,14 @@ namespace ProcPacketTool
             menu.Items.Add("複製位元組 (Ctrl+C)", null, (s, e) => CopyPackets(false));
             menu.Items.Add("複製位元組，含方向與位址 (Ctrl+Shift+C)", null, (s, e) => CopyPackets(true));
             menu.Items.Add("全選 (Ctrl+A)", null, (s, e) => { foreach (ListViewItem it in lvPkt.Items) it.Selected = true; });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("匯出選取的封包（txt）…", null, (s, e) => ExportPackets(true));
+            menu.Items.Add("匯出目前清單全部（txt）…", null, (s, e) => ExportPackets(false));
             lvPkt.ContextMenuStrip = menu;
             lvConn.DoubleClick += (s, e) => FillSendFromConn();
             uiTimer.Tick += (s, e) => DrainQueue();
             connTimer.Tick += (s, e) => RefreshConnections();
-            FormClosing += (s, e) => { if (capture != null) capture.Stop(); StopProxy(); };
+            FormClosing += (s, e) => { if (capture != null) capture.Stop(); StopProxy(); StopCliServer(); };
 
             bool admin = IsAdmin();
             lblAdmin.Text = admin ? "系統管理員：是" : "系統管理員：否（收包需要系統管理員權限）";
@@ -749,6 +859,7 @@ namespace ProcPacketTool
             LoadProcesses();
             uiTimer.Start();
             connTimer.Start();
+            StartCliServer();
         }
 
         void BuildLayout()
@@ -767,7 +878,9 @@ namespace ProcPacketTool
             top.Controls.Add(txtSearch);
             chkOnly32.Margin = new Padding(3, 5, 3, 0);
             top.Controls.Add(chkOnly32);
-            top.SetFlowBreak(chkOnly32, true); // 第一行：選擇方式與搜尋
+            lblCli.Margin = new Padding(20, 7, 3, 0);
+            top.Controls.Add(lblCli);
+            top.SetFlowBreak(lblCli, true); // 第一行：選擇方式與搜尋
             lblTargetKind.Margin = new Padding(3, 7, 0, 0);
             top.Controls.Add(lblTargetKind);
             top.Controls.Add(cboProc);
@@ -803,6 +916,7 @@ namespace ProcPacketTool
             chkFilterHex.Margin = new Padding(3, 5, 3, 0);
             filterBar.Controls.Add(chkFilterHex);
             filterBar.Controls.Add(btnFilterReset);
+            filterBar.Controls.Add(btnExport);
             lblFilterCount.Margin = new Padding(3, 7, 3, 0);
             filterBar.Controls.Add(lblFilterCount);
             var tpPkt = new TabPage("封包");
@@ -886,7 +1000,7 @@ namespace ProcPacketTool
             return g;
         }
 
-        static bool IsAdmin()
+        internal static bool IsAdmin()
         {
             return new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
         }
@@ -901,7 +1015,7 @@ namespace ProcPacketTool
             catch (Exception ex) { MessageBox.Show("無法以系統管理員啟動：" + ex.Message); }
         }
 
-        class ProcItem
+        internal class ProcItem
         {
             public string Name; public int Pid; public int Bits; // Bits：32、64，0 表示查不到
             public IntPtr Hwnd; public string Title; public bool Hidden; // 視窗模式才有
@@ -984,13 +1098,14 @@ namespace ProcPacketTool
             return name;
         }
 
-        List<ProcItem> ListWindows()
+        List<ProcItem> ListWindows() { return ListWindowsCore(chkHiddenWin.Checked); }
+
+        internal static List<ProcItem> ListWindowsCore(bool includeHidden)
         {
             int self = Process.GetCurrentProcess().Id;
             var names = new Dictionary<int, string>();
             var bits = new Dictionary<int, int>();
             var list = new List<ProcItem>();
-            bool includeHidden = chkHiddenWin.Checked;
             EnumWindows((h, l) =>
             {
                 // 只列有標題、不是別的視窗附屬的頂層視窗；隱藏的視窗看勾選框決定
@@ -1038,6 +1153,12 @@ namespace ProcPacketTool
                 ApplyFilter();
                 return;
             }
+            allProcs = ListProcessesCore();
+            ApplyFilter();
+        }
+
+        internal static List<ProcItem> ListProcessesCore()
+        {
             var items = new List<ProcItem>();
             foreach (var p in Process.GetProcesses())
             {
@@ -1045,8 +1166,7 @@ namespace ProcPacketTool
                 catch { }
                 finally { p.Dispose(); }
             }
-            allProcs = items.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Pid).ToList();
-            ApplyFilter();
+            return items.OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase).ThenBy(i => i.Pid).ToList();
         }
 
         void ApplyFilter()
@@ -1160,18 +1280,19 @@ namespace ProcPacketTool
 
         void ToggleCapture()
         {
-            if (capture != null)
-            {
-                capture.Stop();
-                capture = null;
-                btnCapture.Text = "開始收包";
-                cboIface.Enabled = true;
-                return;
-            }
+            if (capture != null) { StopCapture(); return; }
+            if (IsAdmin() && cboIface.SelectedItem != null && currentPid >= 0) EnsureFirewallRule();
+            string err = StartCapture();
+            if (err != null) MessageBox.Show(err);
+        }
+
+        // 開始收包；成功回傳 null，失敗回傳原因（不跳視窗，畫面和 CLI 共用）
+        string StartCapture()
+        {
+            if (capture != null) return null;
             var iface = cboIface.SelectedItem as IfaceItem;
-            if (iface == null) { MessageBox.Show("沒有可用的網卡"); return; }
-            if (currentPid < 0) { MessageBox.Show("請先選進程"); return; }
-            if (IsAdmin()) EnsureFirewallRule();
+            if (iface == null) return "沒有可用的網卡";
+            if (currentPid < 0) return "請先選目標進程";
             try
             {
                 var c = new RawCapture(iface.Ip, () => portSet, () => currentPid, queue);
@@ -1179,17 +1300,38 @@ namespace ProcPacketTool
                 capture = c;
                 btnCapture.Text = "停止收包";
                 cboIface.Enabled = false;
+                return null;
             }
             catch (Exception ex)
             {
-                MessageBox.Show("無法開始收包：" + ex.Message + "\r\n\r\n收包需要以系統管理員身分執行。");
+                return "無法開始收包：" + ex.Message + "（收包需要以系統管理員身分執行）";
             }
+        }
+
+        void StopCapture()
+        {
+            if (capture == null) return;
+            capture.Stop();
+            capture = null;
+            btnCapture.Text = "開始收包";
+            cboIface.Enabled = true;
+        }
+
+        static bool FirewallRuleExists()
+        {
+            return RunNetsh("advfirewall firewall show rule name=\"" + FirewallRuleName() + "\"");
+        }
+
+        static bool AddFirewallRule()
+        {
+            return RunNetsh("advfirewall firewall add rule name=\"" + FirewallRuleName() + "\" dir=in action=allow enable=yes profile=any program=\"" + Application.ExecutablePath + "\"");
         }
 
         // Windows 防火牆會擋掉送進原始通訊端的「收」封包（送出的不擋），所以需要一條允許本工具輸入的規則
         static string FirewallRuleName()
         {
-            return "ProcPacketTool capture (" + System.IO.Path.GetFileName(Application.ExecutablePath) + ")";
+            // 用完整路徑：不同位置的同名 exe 各要一條規則（規則是綁程式路徑的）
+            return "ProcPacketTool capture (" + Application.ExecutablePath + ")";
         }
 
         static bool RunNetsh(string args)
@@ -1206,7 +1348,7 @@ namespace ProcPacketTool
         void EnsureFirewallRule()
         {
             string name = FirewallRuleName();
-            if (RunNetsh("advfirewall firewall show rule name=\"" + name + "\"")) return;
+            if (FirewallRuleExists()) return;
 
             var ans = MessageBox.Show(
                 "Windows 防火牆會擋掉送進來的封包，沒有規則的話只看得到「發」，看不到「收」。\r\n\r\n" +
@@ -1216,8 +1358,7 @@ namespace ProcPacketTool
                 "防火牆規則", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (ans != DialogResult.Yes) return;
 
-            bool ok = RunNetsh("advfirewall firewall add rule name=\"" + name + "\" dir=in action=allow enable=yes profile=any program=\"" + Application.ExecutablePath + "\"");
-            if (!ok) MessageBox.Show("新增防火牆規則失敗，請確認以系統管理員身分執行。");
+            if (!AddFirewallRule()) MessageBox.Show("新增防火牆規則失敗，請確認以系統管理員身分執行。");
         }
 
         void DrainQueue()
@@ -1233,6 +1374,7 @@ namespace ProcPacketTool
                 taken++;
                 TrackHttp(p); // API 分頁看全部封包，不受過濾影響
                 if (chkHideEmpty.Checked && p.Payload.Length == 0) { hiddenEmpty++; continue; } // 純 ACK 之類沒有資料的封包
+                p.Seq = ++packetSeq;
                 packets.Add(p);
                 if (Matches(p)) { lvPkt.Items.Add(MakePacketItem(p)); shown++; }
             }
@@ -1280,59 +1422,15 @@ namespace ProcPacketTool
         // ---- 封包過濾 ----
         void BuildFilter()
         {
-            fDir = (string)cboFilterDir.SelectedItem;
-            fKind = (string)cboFilterKind.SelectedItem;
-            fNeedles = new List<byte[]>();
-            string q = txtFilter.Text;
-            fHasText = q.Trim().Length > 0;
-            fIgnoreCase = false;
-            txtFilter.BackColor = SystemColors.Window;
-            if (!fHasText) return;
-
-            if (chkFilterHex.Checked)
-            {
-                try { fNeedles.Add(Hex.Parse(q)); }
-                catch { txtFilter.BackColor = Color.MistyRose; } // 十六進位格式錯：什麼都不顯示
-                return;
-            }
-            // 文字：同一段字用幾種常見編碼都找一次（遊戲常用 Big5）
-            fIgnoreCase = true;
-            var encs = new List<Encoding> { Encoding.UTF8, Encoding.Unicode };
-            try { encs.Add(Encoding.GetEncoding(950)); } catch { }
-            foreach (var enc in encs)
-            {
-                byte[] b = enc.GetBytes(q);
-                if (b.Length > 0 && !fNeedles.Any(x => x.SequenceEqual(b))) fNeedles.Add(b);
-            }
+            var f = new PacketFilter();
+            f.Dir = (string)cboFilterDir.SelectedItem;
+            f.Kind = (string)cboFilterKind.SelectedItem;
+            bool ok = f.SetText(txtFilter.Text, chkFilterHex.Checked);
+            txtFilter.BackColor = ok ? SystemColors.Window : Color.MistyRose; // 十六進位格式錯：什麼都不顯示
+            uiFilter = f;
         }
 
-        bool Matches(PacketInfo p)
-        {
-            if (fDir != "全部" && p.Direction != fDir) return false;
-            if (fKind == "HTTP" && !(Http.IsRequest(p.Kind) || Http.IsResponse(p.Kind))) return false;
-            if (fKind == "TLS" && !p.Kind.StartsWith("TLS")) return false;
-            if (fKind == "其他" && p.Kind != "") return false;
-            if (fHasText && !fNeedles.Any(n => IndexOf(p.Payload, n, fIgnoreCase) >= 0)) return false;
-            return true;
-        }
-
-        static int IndexOf(byte[] hay, byte[] needle, bool ignoreAsciiCase)
-        {
-            if (needle.Length == 0 || needle.Length > hay.Length) return -1;
-            for (int i = 0; i <= hay.Length - needle.Length; i++)
-            {
-                int j = 0;
-                for (; j < needle.Length; j++)
-                {
-                    byte a = hay[i + j], b = needle[j];
-                    if (a == b) continue;
-                    if (ignoreAsciiCase && a < 128 && b < 128 && char.ToLowerInvariant((char)a) == char.ToLowerInvariant((char)b)) continue;
-                    break;
-                }
-                if (j == needle.Length) return i;
-            }
-            return -1;
-        }
+        bool Matches(PacketInfo p) { return uiFilter.Matches(p); }
 
         void RebuildPacketList()
         {
@@ -1463,19 +1561,28 @@ namespace ProcPacketTool
             int port;
             if (!int.TryParse(txtProxyPort.Text.Trim(), out port) || port < 1 || port > 65535) { MessageBox.Show("埠號不正確"); return; }
             if (!CertAuthority.IsInstalled() && !InstallCert()) { UpdateProxyUi(); return; }
+            string err = StartProxy(port);
+            if (err != null) MessageBox.Show(err);
+        }
 
+        // 啟動代理並把系統代理指過來；根憑證要先裝好。成功回傳 null（不跳視窗，畫面和 CLI 共用）
+        string StartProxy(int port)
+        {
+            if (proxy != null) return null;
+            if (!CertAuthority.IsInstalled()) return "根憑證還沒安裝：請在畫面 API 分頁按「安裝根憑證」（Windows 會跳確認視窗，要本人按）";
             var px = new MitmProxy(port, () => currentPid, () => decryptOnlyTarget, proxyQueue);
             try { px.Start(); }
-            catch (Exception ex) { MessageBox.Show("無法在 127.0.0.1:" + port + " 啟動代理：" + ex.Message); return; }
+            catch (Exception ex) { return "無法在 127.0.0.1:" + port + " 啟動代理：" + ex.Message; }
             try { SystemProxy.PointTo(port); }
             catch (Exception ex)
             {
                 px.Stop();
-                MessageBox.Show("無法設定系統代理：" + ex.Message);
-                return;
+                return "無法設定系統代理：" + ex.Message;
             }
             proxy = px;
+            txtProxyPort.Text = port.ToString();
             UpdateProxyUi();
+            return null;
         }
 
         void StopProxy()
@@ -1485,6 +1592,7 @@ namespace ProcPacketTool
             catch (Exception ex) { MessageBox.Show("還原系統代理設定失敗：" + ex.Message + "\r\n請到「網際網路選項 → 連線 → 區域網路設定」手動關閉代理。"); }
             proxy.Stop();
             proxy = null;
+            UpdateProxyUi();
         }
 
         bool ApiMatches(ApiEntry e)
@@ -1510,6 +1618,7 @@ namespace ProcPacketTool
         void AddApi(ApiEntry e)
         {
             if (e.Source == "收包" && e.Pid == 0 && currentPid > 0) { e.Pid = currentPid; e.ProcName = ProcNameOf(currentPid); }
+            e.Id = ++apiSeq;
             apiEntries.Add(e);
             e.Item = new ListViewItem(new[] { e.Time.ToString("HH:mm:ss.fff"), e.Method, "", "", "", "", "", "", "" }) { Tag = e };
             e.Item.ForeColor = e.Method == "HTTPS" ? Color.Gray : e.Method == "(錯誤)" ? Color.DarkRed : Color.Black;
@@ -1607,6 +1716,56 @@ namespace ProcPacketTool
             try { Clipboard.SetText(sb.ToString()); }
             catch (Exception ex) { MessageBox.Show("複製失敗：" + ex.Message); return; }
             Text = Text.Split('—')[0].TrimEnd() + " — 已複製 " + sel.Count + " 個封包";
+        }
+
+        // 匯出格式：開頭幾行 # 說明，之後一筆一行、Tab 分隔、完整十六進位（畫面與 CLI 共用）
+        internal string ExportText(IList<PacketInfo> list)
+        {
+            var sb = new StringBuilder();
+            sb.Append("# ProcPacketTool 封包匯出\n");
+            sb.Append("# 目標: ").Append(currentPid < 0 ? "-" : ProcNameOf(currentPid) + " (PID " + currentPid + ")");
+            if (currentHwnd != IntPtr.Zero) sb.Append("  視窗: ").Append(WindowTitle(currentHwnd));
+            sb.Append('\n');
+            sb.Append("# 匯出時間: ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).Append('\n');
+            sb.Append("# 筆數: ").Append(list.Count).Append('\n');
+            if (list.Count > 0)
+                sb.Append("# 時間範圍: ").Append(list[0].Time.ToString("yyyy-MM-dd HH:mm:ss.fff"))
+                  .Append(" ~ ").Append(list[list.Count - 1].Time.ToString("yyyy-MM-dd HH:mm:ss.fff")).Append('\n');
+            sb.Append("# 欄位(Tab 分隔): seq\t時間\t方向(in=收,out=發)\t協定\t類型\t來源\t目的\t旗標\t長度\t十六進位位元組\n");
+            foreach (var p in list)
+            {
+                sb.Append(p.Seq).Append('\t').Append(p.Time.ToString("yyyy-MM-dd HH:mm:ss.fff")).Append('\t')
+                  .Append(p.Direction == "收" ? "in" : "out").Append('\t').Append(p.Proto).Append('\t')
+                  .Append(p.Kind.Length == 0 ? "-" : p.Kind).Append('\t')
+                  .Append(p.SrcIp).Append(':').Append(p.SrcPort).Append('\t').Append(p.DstIp).Append(':').Append(p.DstPort).Append('\t')
+                  .Append(p.Flags.Length == 0 ? "-" : p.Flags).Append('\t').Append(p.Payload.Length).Append('\t')
+                  .Append(string.Join(" ", p.Payload.Select(b => b.ToString("X2")))).Append('\n');
+            }
+            return sb.ToString();
+        }
+
+        void ExportPackets(bool selectedOnly)
+        {
+            var list = selectedOnly
+                ? lvPkt.SelectedIndices.Cast<int>().OrderBy(i => i).Select(i => (PacketInfo)lvPkt.Items[i].Tag).ToList()
+                : lvPkt.Items.Cast<ListViewItem>().Select(it => (PacketInfo)it.Tag).ToList();
+            if (list.Count == 0) { MessageBox.Show(selectedOnly ? "沒有選取任何封包" : "清單是空的"); return; }
+
+            using (var dlg = new SaveFileDialog
+            {
+                Filter = "文字檔 (*.txt)|*.txt|所有檔案 (*.*)|*.*",
+                FileName = "packets_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt",
+                Title = "匯出 " + list.Count + " 筆封包"
+            })
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    System.IO.File.WriteAllText(dlg.FileName, ExportText(list).Replace("\n", "\r\n"), new UTF8Encoding(false));
+                    Text = Text.Split('—')[0].TrimEnd() + " — 已匯出 " + list.Count + " 筆封包";
+                }
+                catch (Exception ex) { MessageBox.Show("匯出失敗：" + ex.Message); }
+            }
         }
 
         void FillSendFromPacket()
@@ -1719,9 +1878,11 @@ namespace ProcPacketTool
         static void Main(string[] args)
         {
             // 可用 ProcPacketTool.exe --pid 1234 直接選好進程
+            // --minimized：開啟時縮到最小（排程用系統管理員開啟時不搶前景）
             int pid = -1;
             for (int i = 0; i + 1 < args.Length; i++)
                 if (args[i] == "--pid") int.TryParse(args[i + 1], out pid);
+            bool minimized = args.Contains("--minimized");
 
             // 不管怎麼結束（包括當掉），都要把系統代理還原，不然使用者會上不了網
             Action restoreProxy = () => { try { SystemProxy.Restore(); } catch { } };
@@ -1734,7 +1895,9 @@ namespace ProcPacketTool
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm(pid));
+            var form = new MainForm(pid);
+            if (minimized) form.WindowState = FormWindowState.Minimized;
+            Application.Run(form);
             restoreProxy();
         }
     }

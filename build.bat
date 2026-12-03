@@ -1,8 +1,9 @@
 @echo off
 rem Build with the .NET Framework compiler that ships with Windows (no SDK needed)
 rem Requires .NET Framework 4.7.2 or later (certificate APIs used by the HTTPS decrypting proxy)
-rem   ProcPacketTool.exe   : AnyCPU, runs 64-bit on 64-bit Windows and 32-bit on 32-bit Windows
-rem   ProcPacketTool32.exe : forced x86 (32-bit) build
+rem   ProcPacketTool.exe   : GUI, AnyCPU (64-bit on 64-bit Windows, 32-bit on 32-bit Windows)
+rem   ProcPacketTool32.exe : GUI, forced x86 (32-bit)
+rem   ppt.exe              : command line client (talks to a running ProcPacketTool over a named pipe)
 cd /d "%~dp0"
 set CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe
 if not exist "%CSC%" set CSC=%WINDIR%\Microsoft.NET\Framework\v4.0.30319\csc.exe
@@ -10,15 +11,18 @@ if not exist "%CSC%" (
   echo csc.exe not found. .NET Framework 4.x is required.
   exit /b 1
 )
-set OPTS=/nologo /codepage:65001 /target:winexe /optimize+ /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll
-set SRC=ProcPacketTool.cs ProxyMode.cs
+set OPTS=/nologo /codepage:65001 /optimize+ /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll
+set SRC=ProcPacketTool.cs ProxyMode.cs Cli.cs
 
-"%CSC%" %OPTS% /platform:anycpu /out:ProcPacketTool.exe %SRC%
+"%CSC%" %OPTS% /target:winexe /main:ProcPacketTool.MainForm /platform:anycpu /out:ProcPacketTool.exe %SRC%
 if errorlevel 1 goto fail
-"%CSC%" %OPTS% /platform:x86 /out:ProcPacketTool32.exe %SRC%
+"%CSC%" %OPTS% /target:winexe /main:ProcPacketTool.MainForm /platform:x86 /out:ProcPacketTool32.exe %SRC%
+if errorlevel 1 goto fail
+"%CSC%" %OPTS% /target:exe /main:ProcPacketTool.CliMain /platform:anycpu /out:ppt.exe %SRC%
 if errorlevel 1 goto fail
 echo OK: %~dp0ProcPacketTool.exe
 echo OK: %~dp0ProcPacketTool32.exe
+echo OK: %~dp0ppt.exe
 exit /b 0
 
 :fail
