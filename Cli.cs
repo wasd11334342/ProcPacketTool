@@ -50,7 +50,7 @@ namespace ProcPacketTool
     {
         static readonly HashSet<string> ValueKeys = new HashSet<string> {
             "since", "limit", "dir", "kind", "text", "hex", "port", "proto", "max-bytes", "seconds", "host", "timeout", "bits", "interval",
-            "from", "to", "seq", "out"
+            "from", "to", "seq", "out", "pid", "opcode"
         };
         public readonly List<string> Pos = new List<string>();
         public readonly Dictionary<string, string> Opt = new Dictionary<string, string>();
@@ -527,7 +527,10 @@ namespace ProcPacketTool
   ppt procs [<名稱片段>] [--bits 32|64]
   ppt windows [<標題或名稱片段>] [--no-hidden]
   ppt conns <PID>
+  ppt send --pid <Online PID> --opcode <編號> (--text <body> | --hex ""..."") [--timeout ms]
+                                           透過該 Online.exe 已登入的既有 socket
   ppt send --proto tcp|udp --host <主機> --port <埠> (--text <文字> | --hex ""..."") [--timeout ms]
+                                           另開新連線（一般網路測試）
 ";
 
         static int Main(string[] args)
@@ -724,15 +727,29 @@ namespace ProcPacketTool
 
         static int Send(CliArgs a)
         {
-            string proto = (a.Get("proto") ?? "tcp").ToLowerInvariant();
-            string host = a.Get("host");
-            int port = (int)a.GetLong("port", 0);
             int timeout = (int)a.GetLong("timeout", 2000);
-            if (host == null || port < 1 || port > 65535) { Console.Error.WriteLine("錯誤：需要 --host 與 --port"); return 1; }
             byte[] data;
             if (a.Get("hex") != null) data = Hex.Parse(a.Get("hex"));
             else if (a.Get("text") != null) data = Encoding.UTF8.GetBytes(a.Get("text"));
             else { Console.Error.WriteLine("錯誤：需要 --text 或 --hex"); return 1; }
+
+            string pidText = a.Get("pid");
+            if (pidText != null)
+            {
+                int pid;
+                int opcode = (int)a.GetLong("opcode", 0);
+                if (!int.TryParse(pidText, out pid) || pid <= 0) { Console.Error.WriteLine("錯誤：PID 不是正整數"); return 1; }
+                if (opcode < 1 || opcode > 65535) { Console.Error.WriteLine("錯誤：需要 --opcode 1..65535"); return 1; }
+                string result = OnlineProcessSender.Send(pid, opcode, data, timeout);
+                Console.WriteLine("queued\tPID=" + pid + "\topcode=" + opcode + "\tbody=" + data.Length + "\t" + MainFormHex(data));
+                Console.WriteLine("# " + result);
+                return 0;
+            }
+
+            string proto = (a.Get("proto") ?? "tcp").ToLowerInvariant();
+            string host = a.Get("host");
+            int port = (int)a.GetLong("port", 0);
+            if (host == null || port < 1 || port > 65535) { Console.Error.WriteLine("錯誤：需要 --pid/--opcode，或 --host/--port"); return 1; }
 
             if (proto == "udp")
             {

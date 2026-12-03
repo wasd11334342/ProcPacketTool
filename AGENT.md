@@ -53,7 +53,22 @@ ppt proxy start [--port 8888] | stop | status | only-target on|off
 ```
 `proxy start` 需要根憑證已安裝；沒裝的話請使用者在畫面 API 分頁按「安裝根憑證」，不要自己繞過。
 
-## 發包（不需工具開著）
+## 發包（不需 GUI 開著）
 ```
+ppt send --pid <Online PID> --opcode <編號> (--text <body> | --hex "...") [--timeout ms]
 ppt send --proto tcp|udp --host <主機> --port <埠> (--text <文字> | --hex "...") [--timeout ms]
 ```
+
+第一種由 ProcPacketTool 驗證 Online.exe 版本與唯一的既有 TCP 連線，再在目標進程內呼叫遊戲 send。它不修改 MyPatch.dll。例：
+
+```
+ppt send --pid 40908 --opcode 1962 --hex "01"
+```
+
+## 修改限制
+
+| 規則 | 強制方式 |
+|---|---|
+| 既有 socket 發包只能由 ProcPacketTool 實作，不得要求修改目標 DLL | `build.bat` 掃描 C# 原始碼；出現 `OnlineSocketAgent`、`SocketControl` 或 `MyPatch.dll` 就中止建置 |
+| Online.exe 固定 offset 不得套到未知版本 | `OnlineProcessSender` 在寫入進程前驗證完整 SHA-256 |
+| 無法唯一判定遊戲 TCP 連線時不得發送 | `OnlineProcessSender` 要求目標 PID 只有一條 `ESTABLISHED` TCP |

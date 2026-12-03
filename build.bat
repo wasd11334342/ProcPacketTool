@@ -12,7 +12,15 @@ if not exist "%CSC%" (
   exit /b 1
 )
 set OPTS=/nologo /codepage:65001 /optimize+ /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Security.dll
-set SRC=ProcPacketTool.cs ProxyMode.cs Cli.cs
+set SRC=ProcPacketTool.cs ProxyMode.cs Cli.cs OnlineProcessSender.cs
+
+rem Existing-socket sending must remain self-contained in ProcPacketTool.
+rem A target DLL dependency was a real scope mistake; fail before compiling if it returns.
+findstr /s /i /m /c:"OnlineSocketAgent" /c:"SocketControl" /c:"MyPatch.dll" *.cs >nul 2>nul
+if not errorlevel 1 (
+  echo BUILD FAILED: existing-socket send must not depend on or modify a target DLL. Use OnlineProcessSender.cs.
+  exit /b 1
+)
 
 "%CSC%" %OPTS% /target:winexe /main:ProcPacketTool.MainForm /platform:anycpu /out:ProcPacketTool.exe %SRC%
 if errorlevel 1 goto fail

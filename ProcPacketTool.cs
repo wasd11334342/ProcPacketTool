@@ -692,7 +692,8 @@ namespace ProcPacketTool
         long packetSeq, apiSeq;
 
         // 發包
-        ComboBox cboSendProto = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 60 };
+        ComboBox cboSendProto = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 135 };
+        TextBox txtOpcode = new TextBox { Width = 60, Text = "1962" };
         TextBox txtHost = new TextBox { Width = 140, Text = "127.0.0.1" };
         TextBox txtPort = new TextBox { Width = 60, Text = "80" };
         CheckBox chkHex = new CheckBox { Text = "十六進位", AutoSize = true };
@@ -719,7 +720,7 @@ namespace ProcPacketTool
             Width = 1200; Height = 800;
             Font = new Font("Microsoft JhengHei UI", 9f);
 
-            cboSendProto.Items.AddRange(new object[] { "TCP", "UDP" });
+            cboSendProto.Items.AddRange(new object[] { "Online 既有 Socket", "TCP 新連線", "UDP 新連線" });
             cboSendProto.SelectedIndex = 0;
 
             lvConn.Columns.Add("協定", 50);
@@ -824,6 +825,14 @@ namespace ProcPacketTool
             };
             btnElevate.Click += (s, e) => Elevate();
             btnSend.Click += (s, e) => Send();
+            cboSendProto.SelectedIndexChanged += (s, e) =>
+            {
+                bool online = (string)cboSendProto.SelectedItem == "Online 既有 Socket";
+                txtOpcode.Enabled = online;
+                txtHost.Enabled = txtPort.Enabled = !online;
+            };
+            txtOpcode.Enabled = true;
+            txtHost.Enabled = txtPort.Enabled = false;
             lvPkt.SelectedIndexChanged += (s, e) => ShowPacketDetail();
             lvPkt.DoubleClick += (s, e) => FillSendFromPacket();
             lvPkt.KeyDown += (s, e) =>
@@ -958,15 +967,17 @@ namespace ProcPacketTool
 
             // 下方：發包
             var sendBar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true };
-            sendBar.Controls.Add(new Label { Text = "協定：", AutoSize = true, Margin = new Padding(3, 7, 0, 0) });
+            sendBar.Controls.Add(new Label { Text = "模式：", AutoSize = true, Margin = new Padding(3, 7, 0, 0) });
             sendBar.Controls.Add(cboSendProto);
+            sendBar.Controls.Add(new Label { Text = "Opcode：", AutoSize = true, Margin = new Padding(3, 7, 0, 0) });
+            sendBar.Controls.Add(txtOpcode);
             sendBar.Controls.Add(new Label { Text = "目標主機：", AutoSize = true, Margin = new Padding(3, 7, 0, 0) });
             sendBar.Controls.Add(txtHost);
             sendBar.Controls.Add(new Label { Text = "埠：", AutoSize = true, Margin = new Padding(3, 7, 0, 0) });
             sendBar.Controls.Add(txtPort);
             sendBar.Controls.Add(chkHex);
             sendBar.Controls.Add(btnSend);
-            sendBar.Controls.Add(new Label { Text = "注意：這是本工具自己開一條新連線送出，對方看到的是另一條新連線，不是目標進程原本那條", AutoSize = true, ForeColor = Color.Gray, Margin = new Padding(3, 7, 0, 0) });
+            sendBar.Controls.Add(new Label { Text = "Online 模式會在目標進程呼叫遊戲 send，使用該 PID 已登入的 TCP socket；新連線模式只供一般測試", AutoSize = true, ForeColor = Color.Gray, Margin = new Padding(3, 7, 0, 0) });
 
             var payloadPanel = new Panel { Dock = DockStyle.Fill };
             payloadPanel.Controls.Add(txtPayload);
@@ -1773,7 +1784,25 @@ namespace ProcPacketTool
             if (lvPkt.SelectedItems.Count == 0) return;
             var p = (PacketInfo)lvPkt.SelectedItems[0].Tag;
             bool outgoing = p.Direction == "發";
-            cboSendProto.SelectedItem = p.Proto;
+            if (outgoing && p.Proto == "TCP" && currentPid > 0 && p.Payload.Length >= 6)
+            {
+                int frameLength = (p.Payload[0] << 8) | p.Payload[1];
+                int opcode = (p.Payload[2] << 8) | p.Payload[3];
+                if (frameLength >= 6 && frameLength <= p.Payload.Length)
+                {
+                    // Online client frames end with its current messageIndex.  The
+                    // in-process game sender appends a fresh index, so do not replay it.
+                    int bodyLength = frameLength - 6;
+                    byte[] body = new byte[bodyLength];
+                    if (bodyLength != 0) Buffer.BlockCopy(p.Payload, 4, body, 0, bodyLength);
+                    cboSendProto.SelectedItem = "Online 既有 Socket";
+                    txtOpcode.Text = opcode.ToString();
+                    chkHex.Checked = true;
+                    txtPayload.Text = string.Join(" ", body.Select(b => b.ToString("X2")));
+                    return;
+                }
+            }
+            cboSendProto.SelectedItem = p.Proto == "TCP" ? "TCP 新連線" : "UDP 新連線";
             txtHost.Text = (outgoing ? p.DstIp : p.SrcIp).ToString();
             txtPort.Text = (outgoing ? p.DstPort : p.SrcPort).ToString();
             chkHex.Checked = true;
@@ -1784,7 +1813,7 @@ namespace ProcPacketTool
         {
             if (lvConn.SelectedItems.Count == 0) return;
             var c = (ConnInfo)lvConn.SelectedItems[0].Tag;
-            cboSendProto.SelectedItem = c.Proto;
+            cboSendProto.SelectedItem = c.Proto == "TCP" ? "TCP 新連線" : "UDP 新連線";
             if (c.RemoteIp != null && c.RemotePort != 0)
             {
                 txtHost.Text = c.RemoteIp.ToString(); txtPort.Text = c.RemotePort.ToString();
@@ -1806,20 +1835,40 @@ namespace ProcPacketTool
         void Send()
         {
             string proto = (string)cboSendProto.SelectedItem;
-            string host = txtHost.Text.Trim();
-            int port;
-            if (!int.TryParse(txtPort.Text.Trim(), out port) || port < 1 || port > 65535) { MessageBox.Show("埠號不正確"); return; }
-
             byte[] data;
             try { data = chkHex.Checked ? Hex.Parse(txtPayload.Text) : Encoding.UTF8.GetBytes(txtPayload.Text); }
             catch (Exception ex) { MessageBox.Show("內容格式錯誤：" + ex.Message); return; }
+
+            if (proto == "Online 既有 Socket")
+            {
+                int opcode;
+                if (!int.TryParse(txtOpcode.Text.Trim(), out opcode) || opcode < 1 || opcode > 65535)
+                { MessageBox.Show("Opcode 必須介於 1 到 65535"); return; }
+                btnSend.Enabled = false;
+                var onlineThread = new Thread(() =>
+                {
+                    try
+                    {
+                        string result = OnlineProcessSender.Send(currentPid, opcode, data, 2000);
+                        Log(result + "  opcode=" + opcode + " body=" + data.Length + " bytes\r\n" + Hex.Dump(data));
+                    }
+                    catch (Exception ex) { Log("錯誤：" + ex.Message); }
+                    finally { BeginInvoke(new Action(() => btnSend.Enabled = true)); }
+                }) { IsBackground = true };
+                onlineThread.Start();
+                return;
+            }
+
+            string host = txtHost.Text.Trim();
+            int port;
+            if (!int.TryParse(txtPort.Text.Trim(), out port) || port < 1 || port > 65535) { MessageBox.Show("埠號不正確"); return; }
 
             btnSend.Enabled = false;
             var t = new Thread(() =>
             {
                 try
                 {
-                    if (proto == "TCP") SendTcp(host, port, data); else SendUdp(host, port, data);
+                    if (proto == "TCP 新連線") SendTcp(host, port, data); else SendUdp(host, port, data);
                 }
                 catch (Exception ex) { Log("錯誤：" + ex.Message); }
                 finally { BeginInvoke(new Action(() => btnSend.Enabled = true)); }
