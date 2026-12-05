@@ -1,9 +1,10 @@
 ﻿# 建立「以系統管理員開啟 ProcPacketTool」的排程工作，之後 ppt start-admin 就不用再按 UAC。
-# 必須以系統管理員執行。為了不讓一般權限的程式能藉由替換 exe 取得系統管理員權限，
+# 需要系統管理員權限；用一般權限執行時會自己跳 UAC 提權（build.bat 編譯完就是這樣呼叫）。
+# 為了不讓一般權限的程式能藉由替換 exe 取得系統管理員權限，
 # 工具會先複製到 Program Files（一般權限改不了），排程只執行那一份。
 #
-#   安裝／更新（重新編譯後要再跑一次）： powershell -ExecutionPolicy Bypass -File install-admin-task.ps1
-#   移除：                               powershell -ExecutionPolicy Bypass -File install-admin-task.ps1 -Uninstall
+#   安裝／更新（build.bat 編譯完會自動執行）： powershell -ExecutionPolicy Bypass -File install-admin-task.ps1
+#   移除：                                     powershell -ExecutionPolicy Bypass -File install-admin-task.ps1 -Uninstall
 param(
     [switch]$Uninstall,
     [string]$Log
@@ -14,13 +15,30 @@ $TaskName = 'ProcPacketTool (admin)'
 $InstallDir = Join-Path $env:ProgramFiles 'ProcPacketTool'
 $Exe = Join-Path $InstallDir 'ProcPacketTool.exe'
 $RuleName = "ProcPacketTool capture ($Exe)"   # 要跟程式裡 FirewallRuleName() 的格式一致
+
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    # 不是系統管理員：用 UAC 重新執行自己，等它結束，再把它的輸出印回這個視窗
+    $elevatedLog = Join-Path $env:TEMP 'ProcPacketTool-install.log'
+    Remove-Item $elevatedLog -ErrorAction SilentlyContinue
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Log "' + $elevatedLog + '"'
+    if ($Uninstall) { $argLine += ' -Uninstall' }
+    try {
+        $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList $argLine
+    }
+    catch {
+        Write-Output '已取消 UAC，Program Files 裡的複本沒有更新'
+        exit 1
+    }
+    if (Test-Path $elevatedLog) {
+        Get-Content $elevatedLog -Encoding UTF8 | Where-Object { $_ -match '^(已|錯誤|完成)' }
+    }
+    exit $p.ExitCode
+}
+
 if ($Log) { Start-Transcript -Path $Log -Force | Out-Null }
 
 try {
-    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw '請以系統管理員身分執行這個腳本'
-    }
 
     if ($Uninstall) {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue

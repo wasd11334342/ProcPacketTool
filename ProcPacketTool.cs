@@ -994,14 +994,29 @@ namespace ProcPacketTool
             Controls.Add(outer);
             Controls.Add(top);
 
-            // 分割線要等視窗排版完才設，否則會被縮到最小
-            Shown += (s, e) =>
+            // 分割線要等視窗排版完才設，否則會被縮到最小。
+            // 視窗最小化或太小時 SplitterDistance 會超出合法範圍而丟例外，所以延到視窗有實際大小再設。
+            bool splittersSet = false;
+            Action initSplitters = () =>
             {
-                outer.SplitterDistance = (int)(outer.Height * 0.62);
-                mainSplit.SplitterDistance = (int)(mainSplit.Width * 0.36);
-                pktSplit.SplitterDistance = (int)(pktSplit.Height * 0.6);
-                sendSplit.SplitterDistance = (int)(sendSplit.Width * 0.5);
+                if (splittersSet || WindowState == FormWindowState.Minimized) return;
+                splittersSet = true;
+                SetSplit(outer, 0.62);
+                SetSplit(mainSplit, 0.36);
+                SetSplit(pktSplit, 0.6);
+                SetSplit(sendSplit, 0.5);
             };
+            Shown += (s, e) => initSplitters();
+            Resize += (s, e) => initSplitters();
+        }
+
+        static void SetSplit(SplitContainer sc, double ratio)
+        {
+            int total = sc.Orientation == Orientation.Horizontal ? sc.Height : sc.Width;
+            int min = sc.Panel1MinSize;
+            int max = total - sc.Panel2MinSize - sc.SplitterWidth;
+            if (max < min) return; // 空間不夠，保留預設位置
+            sc.SplitterDistance = Math.Max(min, Math.Min(max, (int)(total * ratio)));
         }
 
         static GroupBox Group(string title, Control inner)

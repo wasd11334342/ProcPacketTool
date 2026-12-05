@@ -31,6 +31,16 @@ if errorlevel 1 goto fail
 echo OK: %~dp0ProcPacketTool.exe
 echo OK: %~dp0ProcPacketTool32.exe
 echo OK: %~dp0ppt.exe
+
+rem Update the admin copy in Program Files that the "ProcPacketTool (admin)" scheduled task runs.
+rem Asks for UAC once. Skip with: build.bat nodeploy
+if /i "%~1"=="nodeploy" exit /b 0
+echo Updating admin copy in Program Files (UAC prompt)...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install-admin-task.ps1"
+if errorlevel 1 (
+  echo DEPLOY FAILED: build is OK, but Program Files copy was not updated
+  exit /b 1
+)
 exit /b 0
 
 :fail

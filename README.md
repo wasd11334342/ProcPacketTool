@@ -30,7 +30,7 @@ ppt help                         # 完整指令
 
 ### 讓命令列能以系統管理員開啟工具
 
-以系統管理員執行一次 `install-admin-task.ps1`：它把 `ProcPacketTool.exe` 複製到 `C:\Program Files\ProcPacketTool\`（一般權限改不了，避免被替換來取得系統管理員權限），建立以最高權限執行的排程工作「ProcPacketTool (admin)」並加上防火牆規則。之後 `ppt start-admin` 就能以系統管理員開啟工具，不會跳 UAC。重新編譯後要再執行一次才會更新那份複本；加 `-Uninstall` 可全部移除。
+以系統管理員執行一次 `install-admin-task.ps1`：它把 `ProcPacketTool.exe` 複製到 `C:\Program Files\ProcPacketTool\`（一般權限改不了，避免被替換來取得系統管理員權限），建立以最高權限執行的排程工作「ProcPacketTool (admin)」並加上防火牆規則。之後 `ppt start-admin` 就能以系統管理員開啟工具，不會跳 UAC。`build.bat` 編譯完會自動執行它來更新那份複本（會跳一次 UAC）；加 `-Uninstall` 可全部移除。
 
 ## 編譯
 
@@ -40,7 +40,7 @@ ppt help                         # 完整指令
 build.bat
 ```
 
-產生 `ProcPacketTool.exe`（AnyCPU）、`ProcPacketTool32.exe`（x86）與命令列的 `ppt.exe`。
+產生 `ProcPacketTool.exe`（AnyCPU）、`ProcPacketTool32.exe`（x86）與命令列的 `ppt.exe`，接著跳 UAC 更新 `C:\Program Files\ProcPacketTool\` 裡給排程用的複本。只想編譯、不更新複本時用 `build.bat nodeploy`。
 
 ## 使用須知
 
